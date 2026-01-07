@@ -22,9 +22,7 @@ documents/*.txt
 !documentation/
 
 # Ignore all content inside inputs and outputs but keep the folders
-inputs/*
 outputs/*
-!inputs/
 !outputs/
 
 # Ignore system files

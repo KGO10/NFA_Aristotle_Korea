@@ -1,9 +1,30 @@
-import os
-import pyodbc
-import pandas as pd
+from __future__ import annotations
+from typing import Sequence
 
-def doc_and_invest_identifier_query(since):
-    query = f'''-- Define eligible funds for prospectus review process
+import pandas as pd
+import pyodbc
+
+__all__ = ["accuracy_data_check_sql", "doc_and_invest_identifier_query"]
+
+
+def _default_connection() -> pyodbc.Connection:
+    return pyodbc.connect(
+        "DRIVER={ODBC Driver 17 for SQL Server};SERVER=DCRODBPRDDB6001;Trusted_Connection=yes;"
+    )
+
+
+def _rows_to_df(rows: list[tuple], columns: list[str]) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    return pd.DataFrame.from_records(rows, columns=columns)
+
+
+def doc_and_invest_identifier_query(
+    since: str,
+    *,
+    connection: pyodbc.Connection | None = None,
+) -> pd.DataFrame:
+    query = """-- Define eligible funds for prospectus review process
         WITH ShareListNordics AS (
             SELECT 
                 ss.SecId,
@@ -160,108 +181,123 @@ def doc_and_invest_identifier_query(since):
         LEFT JOIN [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundBasic fb 
             on fb.FundId = ss.FundId
         WHERE ss.Status = '1'
-        ORDER BY ss.FundId'''
+        ORDER BY ss.FundId"""
 
-    connection = pyodbc.connect('DRIVER={ODBC Driver 17 for SQL Server};SERVER=DCRODBPRDDB6001;Trusted_Connection=yes;')
-    cursor = connection.cursor()
-    cursor.execute(query)
-    col_names = [column[0] for column in cursor.description]
-    sql_data = cursor.fetchall()
-    cursor.close()
-    connection.close()
-    df = pd.DataFrame.from_records(sql_data, columns=col_names)
-    return df
+    conn = connection or _default_connection()
+    close_conn = connection is None
+    cursor = conn.cursor()
+    try:
+        cursor.execute(query)
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+        if close_conn:
+            conn.close()
+    return _rows_to_df(rows, columns)
 
-def accuracy_data_check_sql(sec_id_values):
+
+def accuracy_data_check_sql(
+    sec_id_values: Sequence[str],
+    *,
+    connection: pyodbc.Connection | None = None,
+    verbose: bool = False,
+) -> pd.DataFrame:
+    if not sec_id_values:
+        return pd.DataFrame()
+
     sec_id_list = ",".join([f"'{val}'" for val in sec_id_values])
-    query_1 = f"""
-    drop table if exists #Fund_Basic ;
-    drop table if exists #Company_Info ;
-    drop table if exists #Fees;
-    drop table if exists #StratBenchMark;"""
 
-    query_2 = f"""
-    select ss.SecId, ss.SecurityName as fund_standard_name, fb.LegalName as fund_legal_name, ss.FundId, ss.Universe, ii.Identifier as isin, fb.FiscalYearEndMonth,
-    fa.AIFMD as aifmd, fa.UCITS as ucits, fa.IndexFund as index_fund, fa.EnhancedIndexFund as enhanced_index_fund,
-    fa.FundOfFunds as fund_of_funds, fa.MasterFeeder as feeder_fund, fa.MasterFundId as master_fund_id,
-    fb.EffectiveDate, fb.LastUpdate, fcot.CutOffTime as cut_off_time
-    into #Fund_Basic
-    from [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].SecurityData.dbo.SecuritySearch ss
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundBasic fb on ss.FundId = fb.FundId
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.InvestmentIdentifier ii on ss.SecId = ii.InvestmentId
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundAttributes fa on ss.FundId = fa.FundId
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundCutOffTime fcot on fcot.FundId = ss.FundId
-    --- where ss.CountryId in ('DEU') and ss.Status in (1) and ;
-    where ii.IdentifierType = 2 and ss.SecId in  ({sec_id_list})"""
+    statements = [
+        """
+        drop table if exists #Fund_Basic ;
+        drop table if exists #Company_Info ;
+        drop table if exists #Fees;
+        drop table if exists #StratBenchMark;
+        """,
+        f"""
+        select ss.SecId, ss.SecurityName as fund_standard_name, fb.LegalName as fund_legal_name, ss.FundId, ss.Universe, ii.Identifier as isin, fb.FiscalYearEndMonth,
+        fa.AIFMD as aifmd, fa.UCITS as ucits, fa.IndexFund as index_fund, fa.EnhancedIndexFund as enhanced_index_fund,
+        fa.FundOfFunds as fund_of_funds, fa.MasterFeeder as feeder_fund, fa.MasterFundId as master_fund_id,
+        fb.EffectiveDate, fb.LastUpdate, fcot.CutOffTime as cut_off_time
+        into #Fund_Basic
+        from [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].SecurityData.dbo.SecuritySearch ss
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundBasic fb on ss.FundId = fb.FundId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.InvestmentIdentifier ii on ss.SecId = ii.InvestmentId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundAttributes fa on ss.FundId = fa.FundId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundCutOffTime fcot on fcot.FundId = ss.FundId
+        where ii.IdentifierType = 2 and ss.SecId in  ({sec_id_list})
+        """,
+        """
+        select fb.*, pmi.Initial as min_investment_amount, pmi.Subsequent as min_investment_amount_additional, 
+        pcs1.Value as front_load_max, pcs2.Value as deferred_load, pcs3.Value as redemption_fee, 
+        pf.ActualFrontLoad as front_load_actual, pf.ActualDeferLoad as deferred_load_actual,
+        pf.PerformanceFeeCharged as performance_fee_charged, pf.PerformanceFee as performance_fee_percentage, 
+        pf.PerformanceFeeHurdleRate as hurdle_rate, pf.PerformanceFeeHurdleRateFrequency as hurdle_rate_frequency,
+        pf.PerformanceFeeHighWatermark as high_watermark, 	
+        pfs1.Value as management_fee_max, 
+        pf.ActualManagementFee as management_fee_actual, 
+        pfs2.Value as custodian_fee_actual,
+        pf.MaximumCustodianFee as custodian_fee_max,
+        pc.InstitutionalOnly as institutional_investor, pc.QualifiedInvestor as qualified_investor, 
+        pc.SubscriptionSettlementDay as settlement_day
+        into #Fees
+        from #Fund_Basic as fb
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseMinimumInvestment pmi on pmi.SecId = fb.SecId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraint pc on pc.SecId = pmi.SecId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseMiscInfo pmin on pmi.SecId = pmin.SecId 
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.ProspectusFeeSchedule as pfs1 on pfs1.FeeType = 2 and pmi.SecId = pfs1.SecId		
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.ProspectusFeeSchedule as pfs2 on pmi.SecId = pfs2.SecId and pfs2.FeeType = 26		
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraintFeeSchedule pcs1 on pcs1.FeeType = 1 and  pmi.SecId = pcs1.SecId	
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraintFeeSchedule pcs2 on pcs1.FeeType = 9 and  pmi.SecId = pcs2.SecId	
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraintFeeSchedule pcs3 on pcs1.FeeType = 8 and  pmi.SecId = pcs2.SecId	
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.ProspectusFees pf on pmi.SecId = pf.SecId;
+        """,
+        """
+        select #Fees.*, 
+        obs.BenchmarkName as benchmark_primary 
+        into #StratBenchMark
+        from #Fees
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundNarratives fn on fn.FundId = #Fees.FundId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundBenchmarkIndexMapping fbim on fn.FundId = fbim.FundId
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].SecurityData.dbo.OtherBenchmarkSearch obs on fbim.RawBenchmarkId = obs.BenchmarkId; 
+        """,
+        """
+        select fcl.FundId, fcl.CompanyType, fcl.CompanyId, cb.Name
+        into #Company_Info
+        from [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundCompanyLink fcl 
+        left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.CompanyBasic cb on cb.CompanyId = fcl.CompanyId
+        where fcl.CompanyType in (17, 2, 1, 6, 4, 8, 15);
+        """,
+        """
+        select 
+        #StratBenchMark.*, 
+        cs17.Name as investment_provider, cs2.Name as advisor, cs1.Name as administrator, cs6.Name as custodian, cs8.Name as auditor, cs4.Name as distributor, cs15.Name as umbrella
+        from #StratBenchMark
+        left join #Company_Info cs17 on cs17.FundId = #StratBenchMark.FundId and cs17.CompanyType = 17
+        left join #Company_Info cs2 on cs2.FundId = #StratBenchMark.FundId and cs2.CompanyType = 2
+        left join #Company_Info cs1 on cs1.FundId = #StratBenchMark.FundId and cs1.CompanyType = 1
+        left join #Company_Info cs6 on cs6.FundId = #StratBenchMark.FundId and cs6.CompanyType = 6
+        left join #Company_Info cs4 on cs4.FundId = #StratBenchMark.FundId and cs4.CompanyType = 4
+        left join #Company_Info cs8 on cs8.FundId = #StratBenchMark.FundId and cs8.CompanyType = 8
+        left join #Company_Info cs15 on cs15.FundId = #StratBenchMark.FundId and cs15.CompanyType = 15;
+        """,
+    ]
 
-    query_3 = """
-    select fb.*, pmi.Initial as min_investment_amount, pmi.Subsequent as min_investment_amount_additional, 
-    pcs1.Value as front_load_max, pcs2.Value as deferred_load, pcs3.Value as redemption_fee, 
-    pf.ActualFrontLoad as front_load_actual, pf.ActualDeferLoad as deferred_load_actual,
-    pf.PerformanceFeeCharged as performance_fee_charged, pf.PerformanceFee as performance_fee_percentage, 
-    pf.PerformanceFeeHurdleRate as hurdle_rate, pf.PerformanceFeeHurdleRateFrequency as hurdle_rate_frequency,
-    pf.PerformanceFeeHighWatermark as high_watermark, 	
-    pfs1.Value as management_fee_max, 
-    pf.ActualManagementFee as management_fee_actual, 
-    pfs2.Value as custodian_fee_actual,
-    pf.MaximumCustodianFee as custodian_fee_max,
-    pc.InstitutionalOnly as institutional_investor, pc.QualifiedInvestor as qualified_investor, 
-    pc.SubscriptionSettlementDay as settlement_day
-    into #Fees
-    from #Fund_Basic as fb
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseMinimumInvestment pmi on pmi.SecId = fb.SecId
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraint pc on pc.SecId = pmi.SecId
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseMiscInfo pmin on pmi.SecId = pmin.SecId 
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.ProspectusFeeSchedule as pfs1 on pfs1.FeeType = 2 and pmi.SecId = pfs1.SecId		
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.ProspectusFeeSchedule as pfs2 on pmi.SecId = pfs2.SecId and pfs2.FeeType = 26		
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraintFeeSchedule pcs1 on pcs1.FeeType = 1 and  pmi.SecId = pcs1.SecId	
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraintFeeSchedule pcs2 on pcs1.FeeType = 9 and  pmi.SecId = pcs2.SecId	
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.PurchaseConstraintFeeSchedule pcs3 on pcs1.FeeType = 8 and  pmi.SecId = pcs2.SecId	
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.ProspectusFees pf on pmi.SecId = pf.SecId;
-    """
-    
-    query_4 = """
-    -- Benchmark and Investment strategy
-    select #Fees.*, ---fn.InvestmentStrategy as investment_strategy ---
-    obs.BenchmarkName as benchmark_primary 
-    into #StratBenchMark
-    from #Fees
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundNarratives fn on fn.FundId = #Fees.FundId
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundBenchmarkIndexMapping fbim on fn.FundId = fbim.FundId
-    -- FundId, BenchmarkType, RawBenchmarkId, IndexId, EffectiveDate, Weight, Status
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].SecurityData.dbo.OtherBenchmarkSearch obs on fbim.RawBenchmarkId = obs.BenchmarkId; 
-    -- Not all benchmarks are in the same table"""
+    conn = connection or _default_connection()
+    close_conn = connection is None
+    cursor = conn.cursor()
+    try:
+        for idx, statement in enumerate(statements, start=1):
+            if verbose:
+                print(f"Executing SQL block {idx}/6")
+            cursor.execute(statement)
 
-    query_5 = """
-    -- Add Company to split into management roles next
-    select fcl.FundId, fcl.CompanyType, fcl.CompanyId, cb.Name
-    into #Company_Info
-    from [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.FundCompanyLink fcl 
-    left join [DCPRDREPORTDB.DCC8FC7.EAS.MORNINGSTAR.COM].CurrentData.dbo.CompanyBasic cb on cb.CompanyId = fcl.CompanyId
-    where fcl.CompanyType in (17, 2, 1, 6, 4, 8, 15);"""
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+        if close_conn:
+            conn.close()
 
-    query_6 = """
-    select 
-    #StratBenchMark.*, 
-    cs17.Name as investment_provider, cs2.Name as advisor, cs1.Name as administrator, cs6.Name as custodian, cs8.Name as auditor, cs4.Name as distributor, cs15.Name as umbrella
-    from #StratBenchMark
-    left join #Company_Info cs17 on cs17.FundId = #StratBenchMark.FundId and cs17.CompanyType = 17
-    left join #Company_Info cs2 on cs2.FundId = #StratBenchMark.FundId and cs2.CompanyType = 2
-    left join #Company_Info cs1 on cs1.FundId = #StratBenchMark.FundId and cs1.CompanyType = 1
-    left join #Company_Info cs6 on cs6.FundId = #StratBenchMark.FundId and cs6.CompanyType = 6
-    left join #Company_Info cs4 on cs4.FundId = #StratBenchMark.FundId and cs4.CompanyType = 4
-    left join #Company_Info cs8 on cs8.FundId = #StratBenchMark.FundId and cs8.CompanyType = 8
-    left join #Company_Info cs15 on cs15.FundId = #StratBenchMark.FundId and cs15.CompanyType = 15;"""
-
-    connection = pyodbc.connect('DRIVER={ODBC Driver 17 for SQL Server};SERVER=DCRODBPRDDB6001;Trusted_Connection=yes;')
-    cursor = connection.cursor()
-    for i, query_ in enumerate([query_1,query_2,query_3, query_4, query_5, query_6]):
-        print(f"Exec. query {i+1}")
-        cursor.execute(query_)
-    print("done")
-    col_names = [column[0] for column in cursor.description]
-    sql_data = cursor.fetchall()
-    cursor.close()
-    connection.close()
-    df = pd.DataFrame.from_records(sql_data, columns=col_names)
-    return df
+    return _rows_to_df(rows, columns)

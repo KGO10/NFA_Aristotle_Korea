@@ -1,0 +1,4 @@
+OPENAI_API_KEY=77cfdea618b34064a06942c654dce39c
+OPENAI_ENDPOINT=https://modc-stg-westus-gpt-research.openai.azure.com/
+OPENAI_API_VERSION=2024-02-15-preview
+OPENAI_MODEL=gpt-4o-2024-05-13-research

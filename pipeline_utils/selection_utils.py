@@ -330,10 +330,24 @@ def score_documents(
         assert datapoint_contexts is not None
         try:
             rc = RealityCheckKG(datapoint_contexts=datapoint_contexts, **reality_check_cfg)
-            pre_rc_selection_scores = text_segment_scores_out["selection_score"].copy()
-            text_segment_scores_out = rc.apply(text_segment_scores_out)
-            if not use_embedding_rerank:
-                text_segment_scores_out["selection_score"] = pre_rc_selection_scores
+            if use_embedding_rerank:
+                text_segment_scores_out = rc.apply(text_segment_scores_out)
+            else:
+                # Performance mode: when embeddings are confidence-only, score just the
+                # currently selected top-N keyword segments instead of all candidates.
+                keyword_top_n = (
+                    text_segment_scores_out.sort_values(
+                        ["doc_id", "datapoint", "selection_score"],
+                        ascending=[True, False, False],
+                    )
+                    .groupby(["doc_id", "datapoint"], as_index=False)
+                    .head(max_n_text_segments)
+                    .copy()
+                )
+                if not keyword_top_n.empty:
+                    keyword_top_n = rc.apply(keyword_top_n)
+                    update_cols = ["reality_check_score", "keyword_score_norm"]
+                    text_segment_scores_out.loc[keyword_top_n.index, update_cols] = keyword_top_n[update_cols]
         except Exception as exc:  # pylint: disable=broad-except
             logger.error("RealityCheck scoring failed: %s", exc)
     elif reality_check_cfg and not datapoint_contexts:

@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 import tiktoken
 from nltk.corpus import stopwords
 from nltk.tokenize import TextTilingTokenizer
+
+try:  # Optional dependency for local embeddings
+    from sentence_transformers import SentenceTransformer
+except ImportError:  # pragma: no cover - handled at runtime
+    SentenceTransformer = None  # type: ignore[assignment]
 
 from .text_selection_algorithm import determine_txt_segments, split_by_page
 
@@ -55,6 +62,7 @@ def _segment_text(
     distance_threshold: int,
     distance_interval: int,
 ) -> list[str]:
+    approach = approach.lower()
     if approach == "sentence":
         return [segment for segment in text.split(". ") if segment]
     if approach == "page":
@@ -79,6 +87,144 @@ def _segment_text(
     return text.split(". ")
 
 
+def _normalize_selection_approach(approach: str) -> tuple[str, bool]:
+    base_approach = (approach or "sentence").lower()
+    use_embedding_rerank = False
+    if base_approach.endswith("_embedding"):
+        use_embedding_rerank = True
+        base_approach = base_approach[: -len("_embedding")]
+
+    allowed = {"sentence", "page", "segment_nltk", "segment_custom"}
+    if base_approach not in allowed:
+        raise ValueError(
+            "Approach must be one of 'sentence', 'page', 'segment_nltk', 'segment_custom', "
+            "optionally with a '_embedding' suffix."
+        )
+    return base_approach, use_embedding_rerank
+
+
+class RealityCheckKG:
+    """Embedding-based scorer that boosts keyword hits using datapoint prompts."""
+
+    def __init__(
+        self,
+        datapoint_contexts: Dict[str, str],
+        *,
+        local_model_name: str | None = None,
+        local_model_device: str | None = None,
+        batch_size: int = 16,
+        keyword_weight: float = 0.5,
+        **_ignored: object,
+    ) -> None:
+        self.datapoint_contexts = {
+            datapoint: context.strip()
+            for datapoint, context in datapoint_contexts.items()
+            if isinstance(context, str) and context.strip()
+        }
+        self.local_model_name = (
+            local_model_name
+            or os.getenv("REALITY_CHECK_LOCAL_MODEL")
+            or "paraphrase-multilingual-MiniLM-L12-v2"
+        )
+        self.local_model_device = local_model_device or os.getenv("REALITY_CHECK_LOCAL_DEVICE")
+        if not self.datapoint_contexts:
+            raise ValueError("RealityCheck requires at least one datapoint context.")
+        if SentenceTransformer is None:
+            raise EnvironmentError(
+                "RealityCheck local embeddings require the 'sentence-transformers' package."
+            )
+        if not self.local_model_name:
+            raise EnvironmentError("RealityCheck needs a local embedding model name.")
+        if _ignored:
+            logger.info("Ignoring unsupported RealityCheck settings: %s", ", ".join(sorted(_ignored.keys())))
+
+        self._local_model: Any | None = None
+        self.batch_size = max(1, batch_size)
+        self.keyword_weight = min(max(keyword_weight, 0.0), 1.0)
+
+    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        self._ensure_local_model()
+        vectors = self._local_model.encode(  # type: ignore[union-attr]
+            texts,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+            batch_size=self.batch_size,
+            device=self.local_model_device,
+        )
+        return [vector.tolist() for vector in np.asarray(vectors)]
+
+    def _ensure_local_model(self) -> None:
+        if self._local_model is None:
+            if SentenceTransformer is None:
+                raise EnvironmentError(
+                    "sentence-transformers is not installed; install it to use RealityCheck."
+                )
+            init_kwargs = {}
+            if self.local_model_device:
+                init_kwargs["device"] = self.local_model_device
+            self._local_model = SentenceTransformer(self.local_model_name, **init_kwargs)
+
+    @staticmethod
+    def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+        if not vec_a or not vec_b:
+            return 0.0
+        array_a = np.asarray(vec_a, dtype=float)
+        array_b = np.asarray(vec_b, dtype=float)
+        denom = np.linalg.norm(array_a) * np.linalg.norm(array_b)
+        if denom == 0:
+            return 0.0
+        return float(np.dot(array_a, array_b) / denom)
+
+    def apply(self, scores_df: pd.DataFrame) -> pd.DataFrame:
+        if scores_df.empty:
+            return scores_df
+        applicable_datapoints = [
+            datapoint for datapoint in scores_df["datapoint"].unique() if datapoint in self.datapoint_contexts
+        ]
+        if not applicable_datapoints:
+            logger.warning("RealityCheck requested but no datapoint prompts found; skipping.")
+            return scores_df
+
+        dp_context_map = {dp: self.datapoint_contexts[dp] for dp in applicable_datapoints}
+        dp_embeddings = self._embed_texts(list(dp_context_map.values()))
+        dp_vectors = dict(zip(dp_context_map.keys(), dp_embeddings))
+
+        candidate_mask = scores_df["datapoint"].isin(dp_vectors)
+        working_df = scores_df[candidate_mask].copy()
+        if working_df.empty:
+            return scores_df
+
+        segment_embeddings = self._embed_texts(working_df["text_segment"].fillna("").tolist())
+        datapoints_sequence = working_df["datapoint"].tolist()
+        working_df["reality_check_score"] = [
+            (self._cosine_similarity(segment_vec, dp_vectors[dp]) + 1) / 2
+            for segment_vec, dp in zip(segment_embeddings, datapoints_sequence)
+        ]
+        working_df["reality_check_score"] = working_df["reality_check_score"].clip(lower=0.0, upper=1.0)
+
+        keyword_max = working_df.groupby(["doc_id", "datapoint"])["score"].transform("max").replace(0, 1)
+        working_df["keyword_score_norm"] = working_df["score"] / keyword_max
+
+        working_df["selection_score"] = (
+            self.keyword_weight * working_df["keyword_score_norm"]
+            + (1 - self.keyword_weight) * working_df["reality_check_score"]
+        )
+
+        updated_df = scores_df.copy()
+        if "reality_check_score" not in updated_df.columns:
+            updated_df["reality_check_score"] = 0.0
+        if "selection_score" not in updated_df.columns:
+            updated_df["selection_score"] = updated_df["score"]
+        if "keyword_score_norm" not in updated_df.columns:
+            updated_df["keyword_score_norm"] = 0.0
+
+        update_columns = ["reality_check_score", "selection_score", "keyword_score_norm"]
+        updated_df.loc[working_df.index, update_columns] = working_df[update_columns]
+        return updated_df
+
+
 def score_documents(
     pdfs_as_text_collection: Dict[str, str],
     doc_list: pd.DataFrame,
@@ -89,7 +235,10 @@ def score_documents(
     max_n_text_segments: int,
     max_text_chunk_tokens: int,
     encoding_name: str = "gpt-4o",
+    datapoint_contexts: Dict[str, str] | None = None,
+    reality_check_cfg: dict | None = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    segment_approach, use_embedding_rerank = _normalize_selection_approach(approach)
     keywords_by_datapoint = {
         datapoint: keywords_df[keywords_df["datapoint"] == datapoint]["keyword"].tolist()
         for datapoint in keywords_df["datapoint"].unique()
@@ -112,7 +261,7 @@ def score_documents(
         doc_lang = str(shareclass_data["DocLanguage"].iloc[0]).lower()
         text_segments = _segment_text(
             text_whole_doc,
-            approach,
+            segment_approach,
             compiled_keywords_by_datapoint,
             doc_lang,
             distance_threshold,
@@ -159,8 +308,39 @@ def score_documents(
                 "token_count",
             ]
         )
+
+    if "score" in text_segment_scores_out.columns:
+        text_segment_scores_out["selection_score"] = text_segment_scores_out["score"]
+    else:
+        text_segment_scores_out["selection_score"] = 0
+    if "reality_check_score" not in text_segment_scores_out.columns:
+        text_segment_scores_out["reality_check_score"] = 0.0
+    if "keyword_score_norm" not in text_segment_scores_out.columns:
+        text_segment_scores_out["keyword_score_norm"] = 0.0
+
+    should_apply_reality_check = bool(reality_check_cfg and datapoint_contexts)
+    if use_embedding_rerank and not reality_check_cfg:
+        logger.warning(
+            "Embedding-enhanced approach '%s' selected but RealityCheck is disabled; falling back to keyword-only ranking.",
+            approach,
+        )
+
+    if should_apply_reality_check:
+        assert reality_check_cfg is not None
+        assert datapoint_contexts is not None
+        try:
+            rc = RealityCheckKG(datapoint_contexts=datapoint_contexts, **reality_check_cfg)
+            pre_rc_selection_scores = text_segment_scores_out["selection_score"].copy()
+            text_segment_scores_out = rc.apply(text_segment_scores_out)
+            if not use_embedding_rerank:
+                text_segment_scores_out["selection_score"] = pre_rc_selection_scores
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("RealityCheck scoring failed: %s", exc)
+    elif reality_check_cfg and not datapoint_contexts:
+        logger.warning("RealityCheck requested but datapoint_contexts was None; skipping embedding scoring.")
+
     text_segment_selection = (
-        text_segment_scores_out.sort_values(["doc_id", "datapoint", "score"], ascending=[True, False, False])
+        text_segment_scores_out.sort_values(["doc_id", "datapoint", "selection_score"], ascending=[True, False, False])
         .groupby(["doc_id", "datapoint"], as_index=False)
         .head(max_n_text_segments)
     )
@@ -197,4 +377,4 @@ def score_documents(
     return text_segment_scores_out, text_segment_selection, chunk_size_check_df
 
 
-__all__ = ["score_documents"]
+__all__ = ["score_documents", "RealityCheckKG"]

@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Iterable, Tuple
-
-import pandas as pd
+from typing import Any, Iterable
 from openai import AzureOpenAI
 
 
@@ -31,34 +29,6 @@ def validate_json_response(response_text: str, dp_field: str) -> list[dict[str, 
             if field not in item:
                 raise ValueError(f"Missing required field: {field} in one of the objects")
     return parsed_response
-
-
-def split_value_and_confidence(raw_value: Any) -> Tuple[Any, float | None]:
-    """Split '<value>,<confidence>' strings coming back from the LLM."""
-    if not isinstance(raw_value, str):
-        return raw_value, None
-    parts = raw_value.rsplit(",", 1)
-    if len(parts) != 2:
-        return raw_value.strip(), None
-    value_part, confidence_part = parts
-    try:
-        confidence = float(confidence_part.strip())
-    except ValueError:
-        confidence = None
-    return value_part.strip(), confidence
-
-
-def augment_with_value_and_confidence(df: pd.DataFrame, source_column: str = "chat_gpt_value") -> pd.DataFrame:
-    """Attach `value_extracted` and `confidence_score` columns to the dataframe."""
-    if {"value_extracted", "confidence_score"}.issubset(df.columns):
-        return df
-    split_df = df[source_column].apply(
-        lambda value: pd.Series(
-            split_value_and_confidence(value),
-            index=["value_extracted", "confidence_score"],
-        )
-    )
-    return pd.concat([df, split_df], axis=1)
 
 
 class GPTClient:

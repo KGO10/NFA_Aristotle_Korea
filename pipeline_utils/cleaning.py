@@ -15,7 +15,9 @@ def clean_int(series: pd.Series) -> pd.Series:
 
 def clean_str(series: pd.Series) -> pd.Series:
     """Normalize strings by stripping whitespace and lowering case."""
-    return series.astype(str).str.strip().str.lower()
+    # Keep missing values as <NA> and normalize null-like text tokens back to <NA>.
+    cleaned = series.astype("string").str.strip().str.lower()
+    return cleaned.replace({"": pd.NA, "nan": pd.NA, "none": pd.NA, "null": pd.NA, "<na>": pd.NA})
 
 
 def clean_datetime(series: pd.Series) -> pd.Series:

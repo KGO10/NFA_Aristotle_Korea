@@ -243,8 +243,15 @@ def score_documents(
         datapoint: keywords_df[keywords_df["datapoint"] == datapoint]["keyword"].tolist()
         for datapoint in keywords_df["datapoint"].unique()
     }
+    def _compile_keyword(kw: str) -> re.Pattern:
+        # If the keyword already contains regex metacharacters treat it as a
+        # raw pattern; otherwise wrap it in word-boundary anchors.
+        if re.search(r"\\[sSwWdDbBpP]|[|(\[{.+*?^$]", kw):
+            return re.compile(kw)
+        return re.compile(rf"\b{re.escape(kw)}\b")
+
     compiled_keywords_by_datapoint: Dict[str, list[re.Pattern]] = {
-        datapoint: [re.compile(rf"\b{re.escape(keyword)}\b") for keyword in keywords]
+        datapoint: [_compile_keyword(keyword) for keyword in keywords]
         for datapoint, keywords in keywords_by_datapoint.items()
     }
 
@@ -252,10 +259,10 @@ def score_documents(
     encoding = tiktoken.encoding_for_model(encoding_name)
 
     for doc_id_str, text_whole_doc in pdfs_as_text_collection.items():
-        doc_id_int = int(doc_id_str)
-        shareclass_data = doc_list[doc_list["DocumentId"] == doc_id_int].copy()
+        doc_id_key = str(doc_id_str)
+        shareclass_data = doc_list[doc_list["DocumentId"].astype(str) == doc_id_key].copy()
         if shareclass_data.empty:
-            logger.warning("No shareclass metadata for document %s", doc_id_int)
+            logger.warning("No shareclass metadata for document %s", doc_id_key)
             continue
         fund_shareclass_terms = _build_shareclass_terms(shareclass_data)
         doc_lang = str(shareclass_data["DocLanguage"].iloc[0]).lower()
@@ -279,7 +286,7 @@ def score_documents(
                 if segmented_text_keyword_score >= 1:
                     rows.append(
                         {
-                            "doc_id": doc_id_int,
+                            "doc_id": doc_id_key,
                             "datapoint": datapoint,
                             "text_segment": segmented_text,
                             "score": segmented_text_keyword_score,
@@ -294,7 +301,7 @@ def score_documents(
         text_segment_scores_out["token_count"] = text_segment_scores_out["text_segment"].apply(
             lambda segment: len(encoding.encode(str(segment)))
         )
-        text_segment_scores_out["doc_id"] = text_segment_scores_out["doc_id"].astype(int)
+        text_segment_scores_out["doc_id"] = text_segment_scores_out["doc_id"].astype(str)
     else:
         text_segment_scores_out = pd.DataFrame(
             columns=[
@@ -350,6 +357,7 @@ def score_documents(
                     text_segment_scores_out.loc[keyword_top_n.index, update_cols] = keyword_top_n[update_cols]
         except Exception as exc:  # pylint: disable=broad-except
             logger.error("RealityCheck scoring failed: %s", exc)
+            print(f"RealityCheck scoring failed: {exc}")
     elif reality_check_cfg and not datapoint_contexts:
         logger.warning("RealityCheck requested but datapoint_contexts was None; skipping embedding scoring.")
 

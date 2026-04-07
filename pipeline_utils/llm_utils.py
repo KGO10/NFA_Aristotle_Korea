@@ -54,6 +54,13 @@ class GPTClient:
                 )
                 return completion.choices[0].message.content
             except Exception as exc:  # pylint: disable=broad-except
+                exc_str = str(exc)
+                # Content filter hits are permanent — retrying won't help.
+                if "content_filter" in exc_str or (
+                    hasattr(exc, "status_code") and exc.status_code == 400  # type: ignore[union-attr]
+                    and "content_filter" in exc_str
+                ):
+                    raise exc
                 retry += 1
                 if retry > max_retry:
                     raise exc

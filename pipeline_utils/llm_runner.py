@@ -87,11 +87,14 @@ class LLMRunner:
                 try:
                     results.append(future.result())
                 except Exception as exc:  # pylint: disable=broad-except
+                    exc_str = str(exc)
+                    error_type = "error_content_filter" if "content_filter" in exc_str else "error"
                     errors.append(
                         {
                             "doc_id": job.get("doc_id"),
                             "datapoint": job.get("datapoint"),
-                            "error_message": str(exc),
+                            "error_message": exc_str,
+                            "error_type": error_type,
                         }
                     )
         return results, errors

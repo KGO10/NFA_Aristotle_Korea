@@ -39,7 +39,7 @@ class LLMRunner:
         api_key: str,
         api_version: str,
         model: str,
-        max_workers: int = 4,
+        max_workers: int = 8,
         progress_desc: str = "LLM calls",
     ) -> None:
         self.endpoint = endpoint

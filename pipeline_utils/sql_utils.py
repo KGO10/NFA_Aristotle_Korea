@@ -519,6 +519,7 @@ def korean_db_data_by_document_ids(
         kf.FCCode                                              AS fc_code,
         kf.ClassificationCode_KOR                              AS classification_code_kor,
         kf.PersonalPension                                     AS personal_pension,
+        kf.CDSC                                                AS cdsc,
         kf.MonthlyPayment                                      AS monthly_payment,
         kf.GroupStockFund                                      AS group_stock_fund,
         kf.KOSPI200Index                                       AS kospi200_index,
@@ -527,6 +528,8 @@ def korean_db_data_by_document_ids(
         fca.InvestmentProfile                                  AS investment_profile,
         pc.InstitutionalOnly                                   AS institutional_investor,
         pc.QualifiedInvestor                                   AS qualified_investor,
+        pc.ClosedToAll                                         AS closed_to_all,
+        pc.Closed                                              AS closed,
         pc.SubscriptionSettlementDay                           AS settlement_day,
         pmi.Initial                                            AS min_investment_amount,
         pmi.Subsequent                                         AS min_investment_amount_additional,
@@ -646,6 +649,7 @@ def korean_db_data_by_document_ids(
         DROP TABLE IF EXISTS #KorFees;
         DROP TABLE IF EXISTS #KorCo;
         DROP TABLE IF EXISTS #KorBench;
+        DROP TABLE IF EXISTS #KorDealing;
         """,
 
         # ── 1. Fund / share-class basics ────────────────────────────────────
@@ -759,7 +763,20 @@ def korean_db_data_by_document_ids(
         GROUP BY kf.FundId;
         """,
 
-        # ── 5. Final SELECT ───────────────────────────────────────────────────
+        # ── 5. Dealing cycle (TimeSeries.HistoricalOperation.DealingCycle) ──
+        f"""
+        SELECT
+            kf.SecId,
+            MAX(CASE WHEN dc.[Type] IN (1, 3) THEN dc.DayLag END) AS dealing_cycle_subscription,
+            MAX(CASE WHEN dc.[Type] IN (2, 3) THEN dc.DayLag END) AS dealing_cycle_redemption
+        INTO #KorDealing
+        FROM #KorFunds kf
+        LEFT JOIN {_REM}.TimeSeries.HistoricalOperation.DealingCycle dc WITH (NOLOCK)
+              ON kf.SecId = dc.SecId
+        GROUP BY kf.SecId;
+        """,
+
+        # ── 6. Final SELECT ───────────────────────────────────────────────────
         f"""
         SELECT
             kf.DocumentId,
@@ -798,17 +815,35 @@ def korean_db_data_by_document_ids(
             kf.group_stock_fund,
             kf.kospi200_index,
             kf.for_retirement_plan,
+            CASE
+                WHEN COALESCE(kf.for_retirement_plan, 0) = 1 AND COALESCE(kf.personal_pension, 0) = 1 THEN 'ForRetirementPlan;PersonalPension'
+                WHEN COALESCE(kf.for_retirement_plan, 0) = 1 THEN 'ForRetirementPlan'
+                WHEN COALESCE(kf.personal_pension, 0) = 1 THEN 'PersonalPension'
+                ELSE NULL
+            END                                                AS share_class_attributes,
             kf.restrict_investor,
             kf.investment_profile,
             kf.investment_profile                              AS investment_strategy,
+            kf.cdsc                                            AS purchase_features,
             kf.institutional_investor,
+            kf.institutional_investor                          AS purchase_attributes,
             kf.qualified_investor,
+            kf.closed_to_all,
+            kf.closed,
+            CASE
+                WHEN COALESCE(kf.closed_to_all, 0) = 1 AND COALESCE(kf.closed, 0) = 1 THEN 'ClosedToAll;Closed'
+                WHEN COALESCE(kf.closed_to_all, 0) = 1 THEN 'ClosedToAll'
+                WHEN COALESCE(kf.closed, 0) = 1 THEN 'Closed'
+                ELSE NULL
+            END                                                AS fund_closing,
             kf.settlement_day,
             kf.min_investment_amount,
             kf.min_investment_amount_additional,
             kf.termination_date,
             kf.distribution_status,
             kf.cut_off_time,
+            kdeal.dealing_cycle_subscription,
+            kdeal.dealing_cycle_redemption,
             -- Fees
             kfees.management_fee_actual,
             kfees.actual_administration_fee,
@@ -865,6 +900,7 @@ def korean_db_data_by_document_ids(
         LEFT JOIN #KorCo    co5   ON kf.FundId = co5.FundId  AND co5.CompanyType  = 5
         LEFT JOIN #KorCo    co7   ON kf.FundId = co7.FundId  AND co7.CompanyType  = 7
         LEFT JOIN #KorBench bm    ON kf.FundId = bm.FundId
+        LEFT JOIN #KorDealing kdeal ON kf.SecId = kdeal.SecId
         OUTER APPLY (
             SELECT TOP 1
                 fn.InvestmentStrategy   AS investment_strategy_raw,
@@ -896,7 +932,8 @@ def korean_db_data_by_document_ids(
             FROM  {_REM}.CurrentData.dbo.FundManagerLink fml WITH (NOLOCK)
             JOIN  #KorFunds kf2 ON kf2.FundId = fml.FundId
             LEFT JOIN {_REM}.CurrentData.dbo.ManagerBasic mb WITH (NOLOCK)
-                  ON fml.ManagerId = mb.ManagerId
+                ON fml.ManagerId = mb.ManagerId
+                 AND mb.LanguageId = '0L00000235'
             WHERE fml.EndDate IS NULL
         ) mgr ON kf.FundId = mgr.FundId AND mgr.rn = 1;
         """,
